@@ -36,6 +36,7 @@ from titiler.multidim import __version__ as titiler_version
 from titiler.multidim.colormaps import cmap
 from titiler.multidim.extensions import open_metadata_dataset
 from titiler.multidim.factory import XarrayMosaicTilerFactory
+from titiler.multidim.netcdf_router import router as netcdf_router
 from titiler.multidim.reader import WhereConditionError
 from titiler.multidim.settings import ApiSettings
 
@@ -96,8 +97,12 @@ xarray_factory = XarrayMosaicTilerFactory(
     ],
     templates=templates,
 )
-app.include_router(xarray_factory.router, tags=["Xarray Tiler API"])
+app.include_router(xarray_factory.router, prefix="/xarray", tags=["Xarray Tiler API"])
 TITILER_CONFORMS_TO.update(xarray_factory.conforms_to)
+
+###############################################################################
+# NetCDF/EMIT endpoints (curvilinear + regular grids, GLT, spectral point query)
+app.include_router(netcdf_router, tags=["NetCDF Tiler API"])
 
 ###############################################################################
 # TileMatrixSets endpoints
