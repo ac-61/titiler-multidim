@@ -39,6 +39,7 @@ from titiler.multidim.factory import XarrayMosaicTilerFactory
 from titiler.multidim.netcdf_router import router as netcdf_router
 from titiler.multidim.reader import WhereConditionError
 from titiler.multidim.settings import ApiSettings
+from titiler.multidim.stac_netcdf_router import router as stac_netcdf_router
 
 logging.getLogger("botocore.credentials").disabled = True
 logging.getLogger("botocore.utils").disabled = True
@@ -103,6 +104,10 @@ TITILER_CONFORMS_TO.update(xarray_factory.conforms_to)
 ###############################################################################
 # NetCDF/EMIT endpoints (curvilinear + regular grids, GLT, spectral point query)
 app.include_router(netcdf_router, tags=["NetCDF Tiler API"])
+
+###############################################################################
+# STAC-NetCDF endpoints (STAC items with NetCDF assets)
+app.include_router(stac_netcdf_router, tags=["STAC-NetCDF Tiler API"])
 
 ###############################################################################
 # TileMatrixSets endpoints
