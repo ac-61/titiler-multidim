@@ -18,17 +18,25 @@ from titiler.xarray import io as titiler_io
 logger = logging.getLogger(__name__)
 
 
-def _get_s3_storage_options(src_path: str) -> dict:
+def _get_storage_options(src_path: str) -> dict:
     """
-    Build storage_options dict for S3 URLs using AWS credentials from environment.
+    Build fsspec ``storage_options`` for remote URLs.
 
-    Args:
-        src_path: URL or path to the dataset
+    - ``s3://`` URLs use AWS credentials from the environment
+      (``AWS_ACCESS_KEY_ID`` / ``AWS_SECRET_ACCESS_KEY`` / ``AWS_SESSION_TOKEN``).
+    - ``http(s)://`` URLs use NASA Earthdata authentication when configured:
+      an ``EARTHDATA_TOKEN`` bearer token, or a ``~/.netrc`` entry read by
+      aiohttp via ``trust_env``. Public HTTPS URLs return ``{}`` so callers keep
+      using the async titiler_io opener.
 
     Returns:
-        Dictionary with S3 credentials if src_path is an S3 URL, else empty dict
+        Dictionary suitable for ``xr.open_dataset(..., storage_options=...)``,
+        or an empty dict when no auth applies.
     """
-    if isinstance(src_path, str) and src_path.startswith('s3://'):
+    if not isinstance(src_path, str):
+        return {}
+
+    if src_path.startswith('s3://'):
         storage_opts = {}
 
         if 'AWS_ACCESS_KEY_ID' in os.environ:
@@ -45,7 +53,43 @@ def _get_s3_storage_options(src_path: str) -> dict:
             return storage_opts
         else:
             logger.warning(f"S3 URL detected but no AWS credentials found in environment: {src_path}")
+        return {}
 
+    if src_path.startswith(('http://', 'https://')):
+        return _get_earthdata_https_options(src_path)
+
+    return {}
+
+
+def _get_earthdata_https_options(src_path: str) -> dict:
+    """
+    Build fsspec HTTPFileSystem ``storage_options`` for NASA Earthdata HTTPS URLs.
+
+    Two mechanisms, checked in order:
+
+    1. ``EARTHDATA_TOKEN`` — an Earthdata Login (EDL) bearer token, sent as an
+       ``Authorization: Bearer <token>`` header on every request (and preserved
+       across the URS OAuth redirect since fsspec keeps one client session).
+    2. ``~/.netrc`` — a ``machine urs.earthdata.nasa.gov`` entry. aiohttp reads
+       it automatically when ``trust_env=True`` and re-applies the credentials
+       to the redirect host. Enabled by default unless ``EARTHDATA_USE_NETRC``
+       is set to a falsey value.
+
+    Local/rewritten paths never reach here (they are resolved to filesystem
+    paths before this is called), so this only affects genuinely remote URLs.
+    """
+    token = os.environ.get('EARTHDATA_TOKEN')
+    if token:
+        logger.info(f"Configured Earthdata bearer-token auth for {src_path}")
+        return {'client_kwargs': {'headers': {'Authorization': f'Bearer {token}'}}}
+
+    use_netrc = os.environ.get('EARTHDATA_USE_NETRC', 'true').lower() not in ('0', 'false', 'no', '')
+    netrc_path = os.path.join(os.path.expanduser('~'), '.netrc')
+    if use_netrc and os.path.exists(netrc_path):
+        logger.info(f"Configured Earthdata .netrc auth (trust_env) for {src_path}")
+        return {'client_kwargs': {'trust_env': True}}
+
+    logger.debug(f"HTTPS URL with no Earthdata auth configured, using default opener: {src_path}")
     return {}
 
 
@@ -53,15 +97,16 @@ def curvilinear_aware_opener(src_path: str, *args, **kwargs):
     """Custom opener that handles NetCDF files with curvilinear grids (2D lat/lon geolocation)"""
     logger.info(f"curvilinear_aware_opener called with: {src_path}")
 
-    # Add S3 storage options if needed
-    storage_options = _get_s3_storage_options(src_path)
+    # Build storage_options for remote URLs (S3 creds or Earthdata HTTPS auth)
+    storage_options = _get_storage_options(src_path)
 
-    # For S3 URLs, call xr.open_dataset directly (titiler_io doesn't support storage_options)
+    # When auth is needed, call xr.open_dataset directly
+    # (titiler_io's AioSession opener doesn't accept storage_options)
     if storage_options:
-        logger.info("Opening S3 dataset with xr.open_dataset (bypassing titiler_io)")
+        logger.info("Opening authenticated remote dataset with xr.open_dataset (bypassing titiler_io)")
         dataset = xr.open_dataset(src_path, engine='h5netcdf', storage_options=storage_options)
     else:
-        # Call the original titiler function for non-S3 URLs
+        # Call the original titiler function for local / public URLs
         dataset = titiler_io.xarray_open_dataset(src_path, *args, **kwargs)
 
     # Check if this is a curvilinear grid file
@@ -84,7 +129,7 @@ def curvilinear_aware_opener(src_path: str, *args, **kwargs):
         try:
             logger.info(f"Opening location group from: {filepath}")
             # Use same storage_options for group opening
-            location_storage_options = _get_s3_storage_options(filepath)
+            location_storage_options = _get_storage_options(filepath)
             location_ds = xr.open_dataset(
                 filepath,
                 group='location',
@@ -162,8 +207,8 @@ def group_aware_opener(src_path: str, *args, **kwargs):
     """
     logger.info(f"group_aware_opener called with: {src_path}")
 
-    # Add S3 storage options if needed
-    storage_options = _get_s3_storage_options(src_path)
+    # Build storage_options for remote URLs (S3 creds or Earthdata HTTPS auth)
+    storage_options = _get_storage_options(src_path)
 
     # Convert URL to filepath if needed
     filepath = src_path
@@ -177,9 +222,10 @@ def group_aware_opener(src_path: str, *args, **kwargs):
                 filepath = os.path.join(mmgis_root, url_path.lstrip('/'))
 
     # Open root dataset first
-    # For S3 URLs, call xr.open_dataset directly (titiler_io doesn't support storage_options)
+    # When auth is needed, call xr.open_dataset directly
+    # (titiler_io's AioSession opener doesn't accept storage_options)
     if storage_options:
-        logger.info("Opening S3 dataset with xr.open_dataset (bypassing titiler_io)")
+        logger.info("Opening authenticated remote dataset with xr.open_dataset (bypassing titiler_io)")
         dataset = xr.open_dataset(src_path, engine='h5netcdf', storage_options=storage_options)
     else:
         dataset = titiler_io.xarray_open_dataset(src_path, *args, **kwargs)
@@ -197,9 +243,10 @@ def group_aware_opener(src_path: str, *args, **kwargs):
 
     # Try to flatten groups if this is an HDF5/NetCDF4 file
     try:
-        # Note: h5py doesn't support S3 URLs directly, skip for S3
-        if filepath.startswith('s3://'):
-            logger.info("Skipping group flattening for S3 URL (h5py limitation)")
+        # Note: h5py can't open remote URLs (s3:// or http(s)://), skip group
+        # scan for those — remote datasets are opened via xarray/fsspec instead.
+        if filepath.startswith(('s3://', 'http://', 'https://')):
+            logger.info("Skipping group flattening for remote URL (h5py limitation)")
         else:
             import h5py
 
@@ -214,7 +261,7 @@ def group_aware_opener(src_path: str, *args, **kwargs):
                         try:
                             # Open this group as an xarray dataset
                             # Use same storage_options as root dataset
-                            group_storage_options = _get_s3_storage_options(filepath)
+                            group_storage_options = _get_storage_options(filepath)
                             group_ds = xr.open_dataset(
                                 filepath,
                                 group=group_name,

@@ -24,35 +24,18 @@ from scipy.ndimage import zoom
 logger = logging.getLogger(__name__)
 
 
-def _get_s3_storage_options(filepath: str) -> Optional[dict]:
+def _get_storage_options(filepath: str) -> Optional[dict]:
     """
-    Build storage_options dict for S3 URLs using AWS credentials from environment.
+    Build fsspec ``storage_options`` for remote URLs.
 
-    Args:
-        filepath: URL or path to the dataset
-
-    Returns:
-        Dictionary with S3 credentials if filepath is an S3 URL, else None
+    Delegates to :func:`titiler.multidim.netcdf_openers._get_storage_options`
+    so the S3-credential and NASA Earthdata HTTPS auth logic lives in one place.
+    Returns ``None`` (rather than an empty dict) when no auth applies, matching
+    the ``xr.open_dataset(storage_options=None)`` convention used below.
     """
-    if isinstance(filepath, str) and filepath.startswith('s3://'):
-        storage_opts = {}
-
-        if 'AWS_ACCESS_KEY_ID' in os.environ:
-            storage_opts['key'] = os.environ['AWS_ACCESS_KEY_ID']
-
-        if 'AWS_SECRET_ACCESS_KEY' in os.environ:
-            storage_opts['secret'] = os.environ['AWS_SECRET_ACCESS_KEY']
-
-        if 'AWS_SESSION_TOKEN' in os.environ:
-            storage_opts['token'] = os.environ['AWS_SESSION_TOKEN']
-
-        if storage_opts:
-            logger.info(f"Configured S3 storage_options for {filepath}")
-            return storage_opts
-        else:
-            logger.warning(f"S3 URL detected but no AWS credentials found in environment: {filepath}")
-
-    return None
+    from titiler.multidim.netcdf_openers import _get_storage_options as _opts
+    opts = _opts(filepath)
+    return opts or None
 
 
 class NetCDFTiler:
@@ -103,8 +86,8 @@ class NetCDFTiler:
         """Load dataset and detect grid type (curvilinear vs regular)"""
         logger.info(f"Loading dataset: {self.filepath}")
 
-        # Get S3 storage options if needed
-        storage_options = _get_s3_storage_options(self.filepath)
+        # Get storage options if needed (S3 creds or Earthdata HTTPS auth)
+        storage_options = _get_storage_options(self.filepath)
 
         # First, try to detect if this has a location group with 2D lat/lon (curvilinear grid)
         is_curvilinear = False
@@ -226,30 +209,46 @@ class NetCDFTiler:
 
         # Try to extract wavelength metadata (works for both grid types)
         try:
-            # Check if dataset has groups attribute (h5netcdf specific)
-            # Note: h5py.File doesn't support S3 URLs directly, skip for S3
-            if self.filepath.startswith('s3://'):
-                logger.debug("Skipping wavelength metadata extraction for S3 URL (h5py limitation)")
-                return
+            is_remote = self.filepath.startswith(('s3://', 'http://', 'https://'))
 
-            import h5py
-            with h5py.File(self.filepath, 'r') as f:
-                if 'sensor_band_parameters' in f.keys():
+            if is_remote:
+                # h5py can't probe remote files for group existence; open the
+                # EMIT/AVIRIS 'sensor_band_parameters' group directly via xarray
+                # (fsspec handles the S3 creds / Earthdata auth in storage_options).
+                try:
                     params = xr.open_dataset(
                         self.filepath,
                         group='sensor_band_parameters',
                         engine='h5netcdf',
                         storage_options=storage_options
                     )
-                    if 'wavelengths' in params.variables:
-                        self.wavelengths = params['wavelengths'].values
-                        logger.info(f"✓ Extracted {len(self.wavelengths)} wavelengths")
-                    if 'fwhm' in params.variables:
-                        self.fwhm = params['fwhm'].values
-                        logger.info(f"✓ Extracted FWHM data")
+                    self._extract_band_params(params)
                     params.close()
+                except Exception as e:
+                    logger.debug(f"No sensor_band_parameters group on remote file: {e}")
+            else:
+                import h5py
+                with h5py.File(self.filepath, 'r') as f:
+                    if 'sensor_band_parameters' in f.keys():
+                        params = xr.open_dataset(
+                            self.filepath,
+                            group='sensor_band_parameters',
+                            engine='h5netcdf',
+                            storage_options=storage_options
+                        )
+                        self._extract_band_params(params)
+                        params.close()
         except Exception as e:
             logger.debug(f"Could not extract wavelength metadata: {e}")
+
+    def _extract_band_params(self, params):
+        """Pull wavelength/FWHM arrays from an opened sensor_band_parameters group."""
+        if 'wavelengths' in params.variables:
+            self.wavelengths = params['wavelengths'].values
+            logger.info(f"✓ Extracted {len(self.wavelengths)} wavelengths")
+        if 'fwhm' in params.variables:
+            self.fwhm = params['fwhm'].values
+            logger.info(f"✓ Extracted FWHM data")
 
     def get_bounds(self) -> Tuple[float, float, float, float]:
         """Get geographic bounds (min_lon, min_lat, max_lon, max_lat)"""
@@ -294,12 +293,23 @@ class NetCDFTiler:
             # Cache the nodata value for this variable
             self.nodata_values[variable] = nodata_value
 
+            # Subsample the spatial dims so we don't stream the whole array just to
+            # estimate a color range. Cap at ~MAX_SAMPLES points per axis; for remote
+            # files (where 'bands' is the contiguous fastest-varying dim) reading the
+            # full band is prohibitively slow.
+            MAX_SAMPLES = 200
+            spatial_dims = [d for d in data_var.dims if d in ('downtrack', 'crosstrack', 'x', 'y')]
+            stride = {}
+            for d in spatial_dims:
+                n = data_var.sizes[d]
+                stride[d] = slice(None, None, max(1, n // MAX_SAMPLES))
+
             # Handle 3D variables (e.g., radiance with bands dimension)
             if len(data_var.dims) == 3:
                 band_dim = [d for d in data_var.dims if d not in ['downtrack', 'crosstrack', 'x', 'y']][0]
-                data = data_var.isel({band_dim: band_idx}).values
+                data = data_var.isel({band_dim: band_idx}).isel(stride).values
             else:
-                data = data_var.values
+                data = data_var.isel(stride).values
 
             # Mask using both nodata value and NaN
             if nodata_value is not None:
@@ -987,13 +997,9 @@ class NetCDFTiler:
         else:
             nodata_value = self.nodata_values[variable]
 
-        # Handle 3D variables (e.g., radiance with bands dimension)
-        if len(data_var.dims) == 3:
-            # Select the band
+        is_3d = len(data_var.dims) == 3
+        if is_3d:
             band_dim = [d for d in data_var.dims if d not in ['downtrack', 'crosstrack']][0]
-            data = data_var.isel({band_dim: band_idx}).values
-        else:
-            data = data_var.values
 
         # Apply orthorectification using GLT (SpectralUtil approach)
         # Create output array in orthorectified space
@@ -1004,27 +1010,47 @@ class NetCDFTiler:
         valid_glt = np.isfinite(glt_x_subset) & np.isfinite(glt_y_subset) & (glt_x_subset > 0) & (glt_y_subset > 0)
 
         if np.any(valid_glt):
-            # Convert to 0-indexed
+            # Convert to 0-indexed (glt_y -> downtrack row, glt_x -> crosstrack col)
             glt_x_idx = (np.abs(glt_x_subset[valid_glt]) - 1).astype(int)
             glt_y_idx = (np.abs(glt_y_subset[valid_glt]) - 1).astype(int)
 
-            # Bounds check
+            # Sensor grid dimensions (downtrack, crosstrack)
+            sensor_rows = data_var.sizes['downtrack']
+            sensor_cols = data_var.sizes['crosstrack']
+
+            # Bounds check against the full sensor grid
             valid_bounds = (
-                (glt_y_idx >= 0) & (glt_y_idx < data.shape[0]) &
-                (glt_x_idx >= 0) & (glt_x_idx < data.shape[1])
+                (glt_y_idx >= 0) & (glt_y_idx < sensor_rows) &
+                (glt_x_idx >= 0) & (glt_x_idx < sensor_cols)
             )
 
             if np.any(valid_bounds):
-                # Fetch data values using GLT indices (vectorized array indexing)
-                # Create a flat array to hold the fetched values
-                fetched_data = data[glt_y_idx[valid_bounds], glt_x_idx[valid_bounds]]
+                by = glt_y_idx[valid_bounds]
+                bx = glt_x_idx[valid_bounds]
 
-                # Create a combined mask for valid_glt AND valid_bounds
-                # We need to map valid_bounds back to the ortho_subset coordinates
+                # Only read the sensor-space bounding box this tile touches, for the
+                # single band requested. Avoids pulling the full band across the swath —
+                # critical for remote (S3/HTTPS) reads where 'bands' is the contiguous
+                # fastest-varying dimension.
+                sy0, sy1 = int(by.min()), int(by.max()) + 1
+                sx0, sx1 = int(bx.min()), int(bx.max()) + 1
+
+                window = data_var.isel(
+                    downtrack=slice(sy0, sy1),
+                    crosstrack=slice(sx0, sx1),
+                )
+                if is_3d:
+                    window = window.isel({band_dim: band_idx})
+                window_data = window.values
+
+                # Fetch values from the window using indices offset to the window origin
+                fetched_data = window_data[by - sy0, bx - sx0]
+
+                # Map valid_bounds back to the ortho_subset coordinates
                 output_mask = np.zeros(ortho_subset.shape, dtype=bool)
                 output_mask[valid_glt] = valid_bounds
 
-                # Now assign the fetched data to the correct positions
+                # Assign the fetched data to the correct positions
                 ortho_subset[output_mask] = fetched_data
 
         logger.debug(f"Orthorectified subset: {np.sum(np.isfinite(ortho_subset))} valid pixels out of {ortho_subset.size}")
