@@ -55,11 +55,14 @@ def curvilinear_aware_opener(src_path: str, *args, **kwargs):
 
     # Add S3 storage options if needed
     storage_options = _get_s3_storage_options(src_path)
-    if storage_options:
-        kwargs.setdefault('storage_options', storage_options)
 
-    # Call the original titiler function
-    dataset = titiler_io.xarray_open_dataset(src_path, *args, **kwargs)
+    # For S3 URLs, call xr.open_dataset directly (titiler_io doesn't support storage_options)
+    if storage_options:
+        logger.info("Opening S3 dataset with xr.open_dataset (bypassing titiler_io)")
+        dataset = xr.open_dataset(src_path, engine='h5netcdf', storage_options=storage_options)
+    else:
+        # Call the original titiler function for non-S3 URLs
+        dataset = titiler_io.xarray_open_dataset(src_path, *args, **kwargs)
 
     # Check if this is a curvilinear grid file
     is_curvilinear = ('downtrack' in dataset.dims and 'crosstrack' in dataset.dims)
@@ -161,8 +164,6 @@ def group_aware_opener(src_path: str, *args, **kwargs):
 
     # Add S3 storage options if needed
     storage_options = _get_s3_storage_options(src_path)
-    if storage_options:
-        kwargs.setdefault('storage_options', storage_options)
 
     # Convert URL to filepath if needed
     filepath = src_path
@@ -176,7 +177,12 @@ def group_aware_opener(src_path: str, *args, **kwargs):
                 filepath = os.path.join(mmgis_root, url_path.lstrip('/'))
 
     # Open root dataset first
-    dataset = titiler_io.xarray_open_dataset(src_path, *args, **kwargs)
+    # For S3 URLs, call xr.open_dataset directly (titiler_io doesn't support storage_options)
+    if storage_options:
+        logger.info("Opening S3 dataset with xr.open_dataset (bypassing titiler_io)")
+        dataset = xr.open_dataset(src_path, engine='h5netcdf', storage_options=storage_options)
+    else:
+        dataset = titiler_io.xarray_open_dataset(src_path, *args, **kwargs)
 
     # Option 1: Identify root CRS variable before flattening groups
     # This preserves the grid_mapping reference for grouped variables
