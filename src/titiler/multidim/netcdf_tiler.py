@@ -3,23 +3,56 @@ Tiler for NetCDF files with curvilinear or regular grids
 Handles curvilinear grids with 2D lat/lon geolocation arrays
 and regular grids with 1D coordinate arrays in projected CRS
 """
+import logging
+import os
+import time
+from io import BytesIO
+from typing import Optional, Tuple
+
+import morecantile
 import numpy as np
+import rasterio
 import xarray as xr
+from affine import Affine
+from morecantile import Tile
+from PIL import Image
+from pyproj import Transformer
+from rasterio.warp import reproject, Resampling
 from scipy.interpolate import griddata
 from scipy.ndimage import zoom
-from pyproj import Transformer
-from PIL import Image
-from io import BytesIO
-from typing import Tuple
-import logging
-import time
-import rasterio
-from rasterio.warp import reproject, Resampling
-from affine import Affine
-import morecantile
-from morecantile import Tile
 
 logger = logging.getLogger(__name__)
+
+
+def _get_s3_storage_options(filepath: str) -> Optional[dict]:
+    """
+    Build storage_options dict for S3 URLs using AWS credentials from environment.
+
+    Args:
+        filepath: URL or path to the dataset
+
+    Returns:
+        Dictionary with S3 credentials if filepath is an S3 URL, else None
+    """
+    if isinstance(filepath, str) and filepath.startswith('s3://'):
+        storage_opts = {}
+
+        if 'AWS_ACCESS_KEY_ID' in os.environ:
+            storage_opts['key'] = os.environ['AWS_ACCESS_KEY_ID']
+
+        if 'AWS_SECRET_ACCESS_KEY' in os.environ:
+            storage_opts['secret'] = os.environ['AWS_SECRET_ACCESS_KEY']
+
+        if 'AWS_SESSION_TOKEN' in os.environ:
+            storage_opts['token'] = os.environ['AWS_SESSION_TOKEN']
+
+        if storage_opts:
+            logger.info(f"Configured S3 storage_options for {filepath}")
+            return storage_opts
+        else:
+            logger.warning(f"S3 URL detected but no AWS credentials found in environment: {filepath}")
+
+    return None
 
 
 class NetCDFTiler:
@@ -70,20 +103,32 @@ class NetCDFTiler:
         """Load dataset and detect grid type (curvilinear vs regular)"""
         logger.info(f"Loading dataset: {self.filepath}")
 
+        # Get S3 storage options if needed
+        storage_options = _get_s3_storage_options(self.filepath)
+
         # First, try to detect if this has a location group with 2D lat/lon (curvilinear grid)
         is_curvilinear = False
         location_ds = None
 
         try:
             # Try to open location group
-            location_ds = xr.open_dataset(self.filepath, group='location', engine='h5netcdf')
+            location_ds = xr.open_dataset(
+                self.filepath,
+                group='location',
+                engine='h5netcdf',
+                storage_options=storage_options
+            )
             if 'lat' in location_ds.variables and 'lon' in location_ds.variables:
                 is_curvilinear = True
                 logger.info("Found location data in 'location' group")
         except Exception:
             # Fallback: Check if lat/lon exist in root dataset
             try:
-                root_ds = xr.open_dataset(self.filepath, engine='h5netcdf')
+                root_ds = xr.open_dataset(
+                    self.filepath,
+                    engine='h5netcdf',
+                    storage_options=storage_options
+                )
                 if 'lat' in root_ds.variables and 'lon' in root_ds.variables:
                     # Check if they are 2D arrays (curvilinear)
                     if len(root_ds['lat'].dims) == 2:
@@ -99,7 +144,11 @@ class NetCDFTiler:
             # Curvilinear grid - load root dataset if not already loaded
             if self.dataset is None:
                 # Need to load root dataset separately
-                self.dataset = xr.open_dataset(self.filepath, engine='h5netcdf')
+                self.dataset = xr.open_dataset(
+                    self.filepath,
+                    engine='h5netcdf',
+                    storage_options=storage_options
+                )
 
             self.grid_type = 'curvilinear'
 
@@ -178,10 +227,20 @@ class NetCDFTiler:
         # Try to extract wavelength metadata (works for both grid types)
         try:
             # Check if dataset has groups attribute (h5netcdf specific)
+            # Note: h5py.File doesn't support S3 URLs directly, skip for S3
+            if self.filepath.startswith('s3://'):
+                logger.debug("Skipping wavelength metadata extraction for S3 URL (h5py limitation)")
+                return
+
             import h5py
             with h5py.File(self.filepath, 'r') as f:
                 if 'sensor_band_parameters' in f.keys():
-                    params = xr.open_dataset(self.filepath, group='sensor_band_parameters', engine='h5netcdf')
+                    params = xr.open_dataset(
+                        self.filepath,
+                        group='sensor_band_parameters',
+                        engine='h5netcdf',
+                        storage_options=storage_options
+                    )
                     if 'wavelengths' in params.variables:
                         self.wavelengths = params['wavelengths'].values
                         logger.info(f"✓ Extracted {len(self.wavelengths)} wavelengths")
