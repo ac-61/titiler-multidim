@@ -486,6 +486,23 @@ class NetCDFTiler:
             logger.warning(f"Found kerchunk sidecar but failed to open via zarr: {e}")
             self._kerchunk_group = None
 
+    def resolve_rgb_bands(self, rgb_nm) -> list:
+        """
+        The band index nearest to each target wavelength (nm), skipping bands the
+        file flags as bad (``good_wavelengths == 0``) - the rule the
+        emit-data-streamer uses for its true-colour default.
+        """
+        if self.wavelengths is None or len(self.wavelengths) == 0:
+            raise ValueError("This file has no band wavelengths, so RGB bands cannot be chosen by wavelength")
+        wl = np.asarray(self.wavelengths, dtype=float)
+        usable = np.isfinite(wl) & (wl != -9999)
+        if self.good_wavelengths is not None and len(self.good_wavelengths) == len(wl):
+            usable &= np.asarray(self.good_wavelengths).astype(bool)
+        if not usable.any():
+            raise ValueError("This file has no usable bands")
+        candidates = np.flatnonzero(usable)
+        return [int(candidates[np.argmin(np.abs(wl[candidates] - float(nm)))]) for nm in rgb_nm]
+
     def is_stale(self) -> bool:
         """True once the signed URL chunk reads depend on is about to expire."""
         return self.expires_at is not None and time.time() > self.expires_at - SIGNED_URL_MARGIN_SECONDS
@@ -1058,7 +1075,9 @@ class NetCDFTiler:
         rescale_min: float = None,
         rescale_max: float = None,
         buffer_pixels: int = 4,
-        tileMatrixSetId: str = "WebMercatorQuad"
+        tileMatrixSetId: str = "WebMercatorQuad",
+        rgb_bands=None,
+        gamma: float = 1.0
     ) -> bytes:
         """
         Generate a PNG tile for the given coordinates.
@@ -1078,12 +1097,31 @@ class NetCDFTiler:
                           native data resolution and tile size to ensure seamless rendering.
                           Set explicitly to override adaptive calculation.
             tileMatrixSetId: TileMatrixSet ID (e.g., "WebMercatorQuad", "WGS1984Quad")
+            rgb_bands: Three band indices to draw as red, green, blue (optional).
+                       Only for regular lat/lon grids; ``band_idx`` is then ignored.
+            gamma: Gamma for the RGB stretch (1.0 = linear)
 
         Returns:
             PNG image bytes
         """
         # Get TileMatrixSet from morecantile
         tms = morecantile.tms.get(tileMatrixSetId)
+
+        if rgb_bands is not None:
+            if self.grid_type != 'regular_latlon':
+                raise ValueError(
+                    f"RGB tiles are only supported for regular lat/lon grids (e.g. EMIT L3), not '{self.grid_type}'"
+                )
+            return self.generate_regular_latlon_tile(
+                x, y, z, variable,
+                band_idx=band_idx,
+                tile_size=tile_size,
+                rescale_min=rescale_min,
+                rescale_max=rescale_max,
+                tms=tms,
+                rgb_bands=rgb_bands,
+                gamma=gamma
+            )
 
         if self.grid_type == 'regular':
             # Regular grid - use rasterio reprojection
@@ -1670,11 +1708,17 @@ class NetCDFTiler:
         tile_size: int = 256,
         rescale_min: float = None,
         rescale_max: float = None,
-        tms: morecantile.TileMatrixSet = None
+        tms: morecantile.TileMatrixSet = None,
+        rgb_bands=None,
+        gamma: float = 1.0
     ) -> bytes:
         """
         Generate tile for an already-gridded regular lat/lon product (e.g. EMIT
         L3 mosaics) using rasterio reprojection with spatial subsetting.
+
+        With ``rgb_bands`` (three band indices) the tile is a colour image of those
+        bands, stretched linearly between rescale_min and rescale_max (the same
+        range for all three) with ``gamma``; ``band_idx`` is then ignored.
 
         Same approach as generate_regular_tile, but the source grid is already
         in EPSG:4326 (1D lat/lon coordinates), so tile bounds need no CRS
@@ -1712,7 +1756,12 @@ class NetCDFTiler:
             return self._generate_transparent_tile(tile_size)
 
         # Get data variable using cache (medium-impact optimization)
-        data_var = self._get_variable(variable, band_idx=band_idx)
+        if rgb_bands is not None:
+            rgb_bands = [int(b) for b in rgb_bands]
+            data_vars = [self._get_variable(variable, band_idx=b) for b in rgb_bands]
+            data_var = data_vars[0]
+        else:
+            data_var = self._get_variable(variable, band_idx=band_idx)
 
         # Extract nodata value if not already cached
         if variable not in self.nodata_values:
@@ -1773,7 +1822,15 @@ class NetCDFTiler:
         lat_subset = self.lat[min_row:max_row]
 
         # Extract spatial subset of data (lazy load only what we need)
-        source_subset = data_var.isel(lat=slice(min_row, max_row), lon=slice(min_col, max_col)).values
+        window = dict(lat=slice(min_row, max_row), lon=slice(min_col, max_col))
+        if rgb_bands is not None:
+            # One window per band, read together so the chunk fetches overlap
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=len(data_vars)) as pool:
+                subsets = list(pool.map(lambda dv: dv.isel(**window).values, data_vars))
+            source_subset = subsets[0]
+        else:
+            source_subset = data_var.isel(**window).values
 
         t2 = time.perf_counter()
 
@@ -1796,20 +1853,28 @@ class NetCDFTiler:
 
         logger.debug(f"Destination transform: {dst_transform}")
 
-        tile_data = np.full((tile_size, tile_size), np.nan, dtype=np.float32)
-
         dst_crs = tms.rasterio_crs
-        reproject(
-            source=source_subset,
-            destination=tile_data,
-            src_transform=src_transform,
-            src_crs='EPSG:4326',
-            dst_transform=dst_transform,
-            dst_crs=dst_crs,
-            resampling=Resampling.bilinear,
-            src_nodata=nodata_value if nodata_value is not None else np.nan,
-            dst_nodata=np.nan
-        )
+
+        def warp(subset):
+            out = np.full((tile_size, tile_size), np.nan, dtype=np.float32)
+            reproject(
+                source=subset,
+                destination=out,
+                src_transform=src_transform,
+                src_crs='EPSG:4326',
+                dst_transform=dst_transform,
+                dst_crs=dst_crs,
+                resampling=Resampling.bilinear,
+                src_nodata=nodata_value if nodata_value is not None else np.nan,
+                dst_nodata=np.nan
+            )
+            return out
+
+        if rgb_bands is not None:
+            tile_planes = [warp(sub) for sub in subsets]
+            tile_data = tile_planes[0]
+        else:
+            tile_data = warp(source_subset)
 
         t3 = time.perf_counter()
 
@@ -1821,19 +1886,59 @@ class NetCDFTiler:
 
         # Get normalization range
         if rescale_min is None or rescale_max is None:
-            vmin, vmax = self.get_data_range(variable, band_idx)
+            vmin, vmax = self.get_data_range(variable, rgb_bands[0] if rgb_bands is not None else band_idx)
         else:
             vmin, vmax = rescale_min, rescale_max
 
         t4 = time.perf_counter()
 
-        png_bytes = self._data_to_png(tile_data, vmin, vmax, nodata_value)
+        if rgb_bands is not None:
+            png_bytes = self._data_to_rgb_png(tile_planes, vmin, vmax, gamma, nodata_value)
+        else:
+            png_bytes = self._data_to_png(tile_data, vmin, vmax, nodata_value)
 
         t5 = time.perf_counter()
 
         logger.info(f"Regular lat/lon tile complete: total={1000*(t5-t0):.1f}ms (subset={1000*(t2-t1):.1f}ms, reproject={1000*(t3-t2):.1f}ms, png={1000*(t5-t4):.1f}ms)")
 
         return png_bytes
+
+    def _data_to_rgb_png(self, planes, vmin: float, vmax: float, gamma: float = 1.0,
+                         nodata_value: float = None) -> bytes:
+        """
+        Three 2D arrays (red, green, blue) to an RGBA PNG: one linear stretch from
+        [vmin, vmax] to 0-255 for all three, then gamma (``x ** (1 / gamma)``).
+
+        Matches the emit-data-streamer's min/max stretch. A pixel with no data in
+        all three channels is transparent; a channel that is missing on its own
+        draws as 0.
+        """
+        valid = []
+        for plane in planes:
+            ok = np.isfinite(plane)
+            if nodata_value is not None:
+                ok &= plane != nodata_value
+            valid.append(ok)
+        any_valid = valid[0] | valid[1] | valid[2]
+        if not np.any(any_valid):
+            return self._generate_transparent_tile(planes[0].shape[0])
+
+        span = vmax - vmin
+        height, width = planes[0].shape
+        img_array = np.zeros((height, width, 4), dtype=np.uint8)
+        for channel, (plane, ok) in enumerate(zip(planes, valid)):
+            if span > 0:
+                unit = np.clip((np.where(ok, plane, vmin) - vmin) / span, 0.0, 1.0)
+            else:
+                unit = np.where(ok, 0.5, 0.0)
+            if gamma and gamma != 1.0:
+                unit = np.power(unit, 1.0 / gamma)
+            img_array[:, :, channel] = np.where(ok, np.round(unit * 255.0), 0).astype(np.uint8)
+        img_array[:, :, 3] = np.where(any_valid, 255, 0)
+
+        buffer = BytesIO()
+        Image.fromarray(img_array, mode='RGBA').save(buffer, format='PNG', compress_level=1, optimize=False)
+        return buffer.getvalue()
 
     def _data_to_png(self, data: np.ndarray, vmin: float, vmax: float, nodata_value: float = None) -> bytes:
         """

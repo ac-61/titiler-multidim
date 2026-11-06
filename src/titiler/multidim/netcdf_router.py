@@ -82,6 +82,38 @@ def _resolve_filepath(url: str) -> str:
     return filepath
 
 
+def _parse_rgb(rgb_bands, rgb_nm, gamma):
+    """
+    The RGB tile options from the query string, or None for a single-band tile.
+    Raises a 400 for anything malformed, so a bad request never reaches the file.
+    """
+    if rgb_bands is None and rgb_nm is None:
+        return None
+    if rgb_bands is not None and rgb_nm is not None:
+        raise HTTPException(status_code=400, detail="Give rgb_bands or rgb_nm, not both")
+
+    name, raw, cast = ("rgb_bands", rgb_bands, int) if rgb_bands is not None else ("rgb_nm", rgb_nm, float)
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 3:
+        raise HTTPException(status_code=400, detail=f"{name} needs exactly three comma-separated values (red,green,blue)")
+    try:
+        values = [cast(p) for p in parts]
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"{name} must be three {'integers' if cast is int else 'numbers'}")
+    if cast is int and any(v < 0 for v in values):
+        raise HTTPException(status_code=400, detail="rgb_bands cannot be negative")
+    if cast is float and any(not (0 < v < 100000) for v in values):
+        raise HTTPException(status_code=400, detail="rgb_nm values must be wavelengths in nanometres")
+    if not (0.2 <= gamma <= 3.0):
+        raise HTTPException(status_code=400, detail="gamma must be between 0.2 and 3")
+
+    return {
+        "bands": values if rgb_bands is not None else None,
+        "nm": values if rgb_nm is not None else None,
+        "gamma": gamma,
+    }
+
+
 @router.get("/netcdf/info")
 def netcdf_info(url: str):
     """
@@ -198,9 +230,18 @@ def netcdf_tile(
     rescale_min: float = None,
     rescale_max: float = None,
     buffer: int = 4,
+    rgb_bands: str = None,
+    rgb_nm: str = None,
+    gamma: float = 1.0,
 ):
     """
     Generate tiles for NetCDF files with curvilinear or regular grids
+
+    RGB (regular lat/lon grids such as EMIT L3 only): pass ``rgb_bands`` (three band
+    indices, e.g. ``36,24,12``) or ``rgb_nm`` (three wavelengths in nm, e.g.
+    ``650,560,470``, each resolved to the nearest band the file flags as good).
+    The three bands share one linear stretch between rescale_min and rescale_max,
+    with ``gamma``. Without either, a single band (``bidx``) is drawn in grey.
 
     Args:
         tileMatrixSetId: TileMatrixSet ID (e.g., "WebMercatorQuad", "WGS1984Quad")
@@ -213,6 +254,9 @@ def netcdf_tile(
         rescale_min: Minimum value for color scaling (optional, auto-computed if not provided)
         rescale_max: Maximum value for color scaling (optional, auto-computed if not provided)
         buffer: Buffer size in pixels to prevent tile seams (default: 4)
+        rgb_bands: Three comma-separated band indices to draw as red,green,blue
+        rgb_nm: Three comma-separated wavelengths (nm) to draw as red,green,blue
+        gamma: Gamma for the RGB stretch, 0.2-3 (default: 1, linear)
     """
     try:
         # Validate TileMatrixSet
@@ -220,6 +264,8 @@ def netcdf_tile(
             tms = morecantile.tms.get(tileMatrixSetId)
         except Exception:
             raise HTTPException(status_code=400, detail=f"Invalid TileMatrixSet: {tileMatrixSetId}")
+
+        rgb = _parse_rgb(rgb_bands, rgb_nm, gamma)
 
         filepath = _resolve_filepath(url)
 
@@ -251,6 +297,28 @@ def netcdf_tile(
             else:
                 raise ValueError(f"Variable '{variable}' not found and no spatial variables available")
 
+        # RGB: nearest-good-band lookup is per file, so it happens here with the tiler
+        bands_for_rgb = None
+        if rgb is not None:
+            if tiler.grid_type != 'regular_latlon':
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"RGB tiles are only supported for regular lat/lon grids (e.g. EMIT L3), not '{tiler.grid_type}'",
+                )
+            if rgb['bands'] is not None:
+                bands_for_rgb = rgb['bands']
+            else:
+                try:
+                    bands_for_rgb = tiler.resolve_rgb_bands(rgb['nm'])
+                except ValueError as e:
+                    raise HTTPException(status_code=400, detail=str(e))
+            n_bands = tiler.dataset[variable].sizes.get('bands') if variable in tiler.dataset.variables else None
+            if n_bands is not None and any(b >= n_bands for b in bands_for_rgb):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"rgb_bands must be 0-{n_bands - 1} for this file, got {bands_for_rgb}",
+                )
+
         # Generate tile
         tile_bytes = tiler.generate_tile(
             x, y, z, variable,
@@ -258,7 +326,9 @@ def netcdf_tile(
             rescale_min=rescale_min,
             rescale_max=rescale_max,
             buffer_pixels=buffer,
-            tileMatrixSetId=tileMatrixSetId
+            tileMatrixSetId=tileMatrixSetId,
+            rgb_bands=bands_for_rgb,
+            gamma=rgb['gamma'] if rgb is not None else 1.0,
         )
 
         return Response(content=tile_bytes, media_type="image/png")
