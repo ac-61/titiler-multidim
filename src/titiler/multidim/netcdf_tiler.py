@@ -3,6 +3,7 @@ Tiler for NetCDF files with curvilinear or regular grids
 Handles curvilinear grids with 2D lat/lon geolocation arrays
 and regular grids with 1D coordinate arrays in projected CRS
 """
+import json
 import logging
 import os
 import time
@@ -75,10 +76,12 @@ class NetCDFTiler:
         # Spectral metadata
         self.wavelengths = None
         self.fwhm = None  # Full-width half-maximum
+        self.good_wavelengths = None  # 1 = usable band, 0 = water-absorption / flagged band
         self.band_names = None
 
         # Performance optimizations
         self._transformer = None  # Cached pyproj Transformer for regular grids
+        self._kerchunk_group = None  # zarr group opened via a kerchunk reference sidecar, if found
 
         self._load_dataset()
 
@@ -113,12 +116,26 @@ class NetCDFTiler:
                     storage_options=storage_options
                 )
                 if 'lat' in root_ds.variables and 'lon' in root_ds.variables:
-                    # Check if they are 2D arrays (curvilinear)
                     if len(root_ds['lat'].dims) == 2:
+                        # 2D lat/lon -> per-pixel geolocation (curvilinear)
                         is_curvilinear = True
                         location_ds = root_ds
                         logger.info("Found location data in root group")
-                if not is_curvilinear and root_ds is not None:
+                    elif len(root_ds['lat'].dims) == 1 and len(root_ds['lon'].dims) == 1:
+                        # 1D lat/lon coordinates -> already-gridded regular
+                        # lat/lon product (e.g. EMIT L3 mosaics). No GLT or
+                        # curvilinear reprojection needed - just reproject
+                        # this existing grid to the tile CRS.
+                        self.dataset = root_ds
+                        self.grid_type = 'regular_latlon'
+                        self.crs = 'EPSG:4326'
+                        self.lat = root_ds['lat'].values
+                        self.lon = root_ds['lon'].values
+                        logger.info("✓ Detected regular lat/lon grid (already gridded)")
+                        logger.info(f"  Lat range: {self.lat.min():.4f} to {self.lat.max():.4f} ({len(self.lat)} points)")
+                        logger.info(f"  Lon range: {self.lon.min():.4f} to {self.lon.max():.4f} ({len(self.lon)} points)")
+                        self._try_load_kerchunk_sidecar(storage_options)
+                if not is_curvilinear and self.grid_type is None and root_ds is not None:
                     root_ds.close()
             except Exception as e:
                 logger.debug(f"Could not check root for location data: {e}")
@@ -180,6 +197,9 @@ class NetCDFTiler:
             logger.info(f"  Dataset shape: {self.dataset.dims}")
             logger.info(f"  Lat range: {np.nanmin(self.lat):.4f} to {np.nanmax(self.lat):.4f}")
             logger.info(f"  Lon range: {np.nanmin(self.lon):.4f} to {np.nanmax(self.lon):.4f}")
+        elif self.grid_type == 'regular_latlon':
+            # Already fully set up above (1D lat/lon coords found in root dataset)
+            pass
         else:
             # Possibly regular grid - use group_aware_opener to get CRS and flatten groups
             from titiler.multidim.netcdf_openers import group_aware_opener
@@ -249,6 +269,59 @@ class NetCDFTiler:
         if 'fwhm' in params.variables:
             self.fwhm = params['fwhm'].values
             logger.info(f"✓ Extracted FWHM data")
+        if 'good_wavelengths' in params.variables:
+            self.good_wavelengths = params['good_wavelengths'].values
+
+    def _try_load_kerchunk_sidecar(self, storage_options: dict):
+        """
+        Look for a kerchunk reference sidecar ("<file>.sidecar.json") next to
+        the NetCDF file (e.g. EMIT L3 products ship one alongside the .nc).
+
+        If found, opens it via zarr + fsspec's ReferenceFileSystem, which lets
+        query_point fetch a pixel's chunks concurrently instead of h5py's
+        sequential per-chunk iteration - ~2s vs ~40s for a full-spectrum read
+        on a small-band-chunk file. Tile rendering isn't affected since it
+        only ever touches a handful of chunks already.
+
+        No-ops (self._kerchunk_group stays None) if no sidecar exists or it
+        fails to open; callers fall back to the normal xarray read path.
+        """
+        if not self.filepath.endswith('.nc'):
+            return
+
+        sidecar_url = self.filepath[:-len('.nc')] + '.sidecar.json'
+
+        try:
+            import fsspec
+            with fsspec.open(sidecar_url, **(storage_options or {})) as f:
+                refs = json.load(f)
+        except Exception as e:
+            logger.debug(f"No kerchunk sidecar at {sidecar_url}: {e}")
+            return
+
+        try:
+            import zarr
+
+            base_dir = self.filepath.rsplit('/', 1)[0]
+            remote_protocol = 'https' if self.filepath.startswith(('http://', 'https://')) else 's3'
+            remote_options = dict(storage_options or {})
+            remote_options['asynchronous'] = True
+
+            fs = fsspec.filesystem(
+                'reference',
+                fo=refs,
+                remote_protocol=remote_protocol,
+                remote_options=remote_options,
+                # Sidecar refs are generated against the original NASA URL;
+                # repoint them at wherever this copy actually lives.
+                template_overrides={'u': base_dir},
+                asynchronous=True,
+            )
+            self._kerchunk_group = zarr.open(fs.get_mapper(''), mode='r')
+            logger.info(f"✓ Loaded kerchunk sidecar for fast point queries: {sidecar_url}")
+        except Exception as e:
+            logger.warning(f"Found kerchunk sidecar but failed to open via zarr: {e}")
+            self._kerchunk_group = None
 
     def get_bounds(self) -> Tuple[float, float, float, float]:
         """Get geographic bounds (min_lon, min_lat, max_lon, max_lat)"""
@@ -298,7 +371,7 @@ class NetCDFTiler:
             # files (where 'bands' is the contiguous fastest-varying dim) reading the
             # full band is prohibitively slow.
             MAX_SAMPLES = 200
-            spatial_dims = [d for d in data_var.dims if d in ('downtrack', 'crosstrack', 'x', 'y')]
+            spatial_dims = [d for d in data_var.dims if d in ('downtrack', 'crosstrack', 'x', 'y', 'lat', 'lon')]
             stride = {}
             for d in spatial_dims:
                 n = data_var.sizes[d]
@@ -306,7 +379,7 @@ class NetCDFTiler:
 
             # Handle 3D variables (e.g., radiance with bands dimension)
             if len(data_var.dims) == 3:
-                band_dim = [d for d in data_var.dims if d not in ['downtrack', 'crosstrack', 'x', 'y']][0]
+                band_dim = [d for d in data_var.dims if d not in ['downtrack', 'crosstrack', 'x', 'y', 'lat', 'lon']][0]
                 data = data_var.isel({band_dim: band_idx}).isel(stride).values
             else:
                 data = data_var.isel(stride).values
@@ -356,7 +429,7 @@ class NetCDFTiler:
             # Handle 3D variables with band selection
             if band_idx is not None and len(data_var.dims) == 3:
                 # Find band dimension
-                band_dim = [d for d in data_var.dims if d not in ['downtrack', 'crosstrack', 'x', 'y']][0]
+                band_dim = [d for d in data_var.dims if d not in ['downtrack', 'crosstrack', 'x', 'y', 'lat', 'lon']][0]
                 data_var = data_var.isel({band_dim: band_idx})
 
             # Cache the variable (still lazy - not loaded into memory yet)
@@ -406,6 +479,8 @@ class NetCDFTiler:
             pixel_x, pixel_y = self._find_pixel_curvilinear(lon, lat)
         elif self.grid_type == 'regular':
             pixel_x, pixel_y = self._find_pixel_regular(lon, lat)
+        elif self.grid_type == 'regular_latlon':
+            pixel_x, pixel_y = self._find_pixel_regular_latlon(lon, lat)
         else:
             raise ValueError(f"Unknown grid type: {self.grid_type}")
 
@@ -418,37 +493,37 @@ class NetCDFTiler:
         # Determine band dimension
         if len(data_var.dims) == 3:
             # 3D data: (bands, y, x) or similar
-            band_dim = [d for d in data_var.dims if d not in ['downtrack', 'crosstrack', 'x', 'y', 'northing', 'easting']][0]
+            band_dim = [d for d in data_var.dims if d not in ['downtrack', 'crosstrack', 'x', 'y', 'northing', 'easting', 'lat', 'lon']][0]
 
-            # Extract all bands at this pixel
-            if self.grid_type == 'curvilinear':
-                # Use downtrack/crosstrack or y/x dimensions
-                if 'downtrack' in data_var.dims and 'crosstrack' in data_var.dims:
-                    spectral_data = data_var.isel(downtrack=pixel_y, crosstrack=pixel_x).values
-                else:
-                    spectral_data = data_var.isel(y=pixel_y, x=pixel_x).values
+            # Extract all bands at this pixel, matching whichever spatial
+            # dimension names this variable actually uses
+            if self._kerchunk_group is not None and variable in self._kerchunk_group:
+                # Fast path: fetch the ~29 chunks spanning all bands at this
+                # pixel concurrently via the kerchunk reference index, instead
+                # of h5py's slow sequential per-chunk iteration (~2s vs ~40s).
+                spectral_data = self._kerchunk_group[variable][:, pixel_y, pixel_x]
+            elif 'downtrack' in data_var.dims and 'crosstrack' in data_var.dims:
+                spectral_data = data_var.isel(downtrack=pixel_y, crosstrack=pixel_x).values
+            elif 'northing' in data_var.dims and 'easting' in data_var.dims:
+                spectral_data = data_var.isel(northing=pixel_y, easting=pixel_x).values
+            elif 'lat' in data_var.dims and 'lon' in data_var.dims:
+                spectral_data = data_var.isel(lat=pixel_y, lon=pixel_x).values
             else:
-                # Regular grid uses y/x or northing/easting
-                if 'northing' in data_var.dims and 'easting' in data_var.dims:
-                    spectral_data = data_var.isel(northing=pixel_y, easting=pixel_x).values
-                else:
-                    spectral_data = data_var.isel(y=pixel_y, x=pixel_x).values
+                spectral_data = data_var.isel(y=pixel_y, x=pixel_x).values
 
             # spectral_data is now a 1D array of band values
             spectral_values = spectral_data.tolist()
 
         elif len(data_var.dims) == 2:
             # 2D data: single band
-            if self.grid_type == 'curvilinear':
-                if 'downtrack' in data_var.dims and 'crosstrack' in data_var.dims:
-                    value = data_var.isel(downtrack=pixel_y, crosstrack=pixel_x).values
-                else:
-                    value = data_var.isel(y=pixel_y, x=pixel_x).values
+            if 'downtrack' in data_var.dims and 'crosstrack' in data_var.dims:
+                value = data_var.isel(downtrack=pixel_y, crosstrack=pixel_x).values
+            elif 'northing' in data_var.dims and 'easting' in data_var.dims:
+                value = data_var.isel(northing=pixel_y, easting=pixel_x).values
+            elif 'lat' in data_var.dims and 'lon' in data_var.dims:
+                value = data_var.isel(lat=pixel_y, lon=pixel_x).values
             else:
-                if 'northing' in data_var.dims and 'easting' in data_var.dims:
-                    value = data_var.isel(northing=pixel_y, easting=pixel_x).values
-                else:
-                    value = data_var.isel(y=pixel_y, x=pixel_x).values
+                value = data_var.isel(y=pixel_y, x=pixel_x).values
 
             spectral_values = [float(value)]
         else:
@@ -468,13 +543,42 @@ class NetCDFTiler:
             # Generate wavelength indices as fallback
             wavelengths = list(range(len(spectral_values)))
 
-        return {
+        result = {
             'wavelengths': wavelengths,
             'values': spectral_values,
             'units': str(units),
             'location': {'lon': float(lon), 'lat': float(lat)},
             'pixel': {'x': int(pixel_x), 'y': int(pixel_y)}
         }
+
+        # Per-band metadata and the read pixel's own coordinates, for exports.
+        # Only included when the file carries them and they line up with the bands.
+        n_bands = len(spectral_values)
+        if self.fwhm is not None and len(self.fwhm) == n_bands:
+            result['fwhm'] = np.asarray(self.fwhm, dtype=float).tolist()
+        if self.good_wavelengths is not None and len(self.good_wavelengths) == n_bands:
+            result['good_wavelengths'] = np.asarray(self.good_wavelengths).astype(int).tolist()
+        center = self._pixel_center(int(pixel_x), int(pixel_y))
+        if center is not None:
+            result['pixel_location'] = {'lon': center[0], 'lat': center[1]}
+        return result
+
+    def _pixel_center(self, pixel_x: int, pixel_y: int) -> Optional[Tuple[float, float]]:
+        """(lon, lat) of a pixel's grid position, for reporting which pixel was read."""
+        try:
+            if self.grid_type == 'regular_latlon':
+                return float(self.lon[pixel_x]), float(self.lat[pixel_y])
+            if self.grid_type == 'curvilinear':
+                return float(self.lon[pixel_y, pixel_x]), float(self.lat[pixel_y, pixel_x])
+            if self.grid_type == 'regular':
+                to_wgs84 = Transformer.from_crs(self.crs, 'EPSG:4326', always_xy=True)
+                lon, lat = to_wgs84.transform(
+                    float(self.easting[pixel_x]), float(self.northing[pixel_y])
+                )
+                return float(lon), float(lat)
+        except (IndexError, TypeError, ValueError):
+            logger.debug("Could not resolve pixel centre", exc_info=True)
+        return None
 
     def _find_pixel_curvilinear(self, lon: float, lat: float) -> Tuple[int, int]:
         """
@@ -546,6 +650,38 @@ class NetCDFTiler:
 
         return int(pixel_x), int(pixel_y)
 
+    def _find_pixel_regular_latlon(self, lon: float, lat: float) -> Tuple[int, int]:
+        """
+        Find pixel coordinates in a regular (already-gridded) lat/lon grid.
+
+        No CRS transform needed - the data is already in EPSG:4326, so this
+        just uses searchsorted directly on the 1D lat/lon coordinate arrays.
+
+        Returns:
+            (pixel_x, pixel_y) or (None, None) if outside bounds
+        """
+        if self.lat is None or self.lon is None:
+            raise ValueError("Regular lat/lon grid data (lat/lon) not loaded")
+
+        lon_ascending = self.lon[0] < self.lon[-1]
+        lat_ascending = self.lat[0] < self.lat[-1]
+
+        if lon_ascending:
+            pixel_x = np.searchsorted(self.lon, lon)
+        else:
+            pixel_x = len(self.lon) - np.searchsorted(self.lon[::-1], lon)
+
+        if lat_ascending:
+            pixel_y = np.searchsorted(self.lat, lat)
+        else:
+            pixel_y = len(self.lat) - np.searchsorted(self.lat[::-1], lat)
+
+        if pixel_x < 0 or pixel_x >= len(self.lon) or pixel_y < 0 or pixel_y >= len(self.lat):
+            logger.warning(f"Point ({lon}, {lat}) is outside data bounds")
+            return None, None
+
+        return int(pixel_x), int(pixel_y)
+
     def _get_wavelengths(self, data_var):
         """
         Extract wavelength information from dataset metadata.
@@ -580,7 +716,7 @@ class NetCDFTiler:
 
         # Fallback: use band dimension as indices
         if len(data_var.dims) == 3:
-            band_dim = [d for d in data_var.dims if d not in ['downtrack', 'crosstrack', 'x', 'y', 'northing', 'easting']][0]
+            band_dim = [d for d in data_var.dims if d not in ['downtrack', 'crosstrack', 'x', 'y', 'northing', 'easting', 'lat', 'lon']][0]
             n_bands = data_var.sizes[band_dim]
             logger.warning(f"No wavelength metadata found, using band indices 0-{n_bands-1}")
             return list(range(n_bands))
@@ -602,6 +738,28 @@ class NetCDFTiler:
             easting_spacing = abs(float(self.easting[1] - self.easting[0]))
             northing_spacing = abs(float(self.northing[1] - self.northing[0]))
             return easting_spacing, northing_spacing
+
+        elif self.grid_type == 'regular_latlon':
+            # 1D lat/lon coordinate spacing is uniform in degrees; convert the
+            # spacing near the grid's midpoint to meters via geodesic distance.
+            from pyproj import Geod
+            geod = Geod(ellps="WGS84")
+
+            mid_lat = float(self.lat[len(self.lat) // 2])
+            mid_lon_idx = len(self.lon) // 2
+            _, _, lon_spacing_m = geod.inv(
+                float(self.lon[mid_lon_idx]), mid_lat,
+                float(self.lon[mid_lon_idx + 1]), mid_lat
+            )
+
+            mid_lon = float(self.lon[len(self.lon) // 2])
+            mid_lat_idx = len(self.lat) // 2
+            _, _, lat_spacing_m = geod.inv(
+                mid_lon, float(self.lat[mid_lat_idx]),
+                mid_lon, float(self.lat[mid_lat_idx + 1])
+            )
+
+            return abs(float(lon_spacing_m)), abs(float(lat_spacing_m))
 
         else:  # curvilinear grid
             from pyproj import Geod
@@ -763,6 +921,17 @@ class NetCDFTiler:
         if self.grid_type == 'regular':
             # Regular grid - use rasterio reprojection
             return self.generate_regular_tile(
+                x, y, z, variable,
+                band_idx=band_idx,
+                tile_size=tile_size,
+                rescale_min=rescale_min,
+                rescale_max=rescale_max,
+                tms=tms
+            )
+        elif self.grid_type == 'regular_latlon':
+            # Already-gridded lat/lon grid (e.g. EMIT L3) - rasterio reprojection,
+            # no GLT/curvilinear step needed
+            return self.generate_regular_latlon_tile(
                 x, y, z, variable,
                 band_idx=band_idx,
                 tile_size=tile_size,
@@ -1321,6 +1490,181 @@ class NetCDFTiler:
         t5 = time.perf_counter()
 
         logger.info(f"Regular grid tile complete: total={1000*(t5-t0):.1f}ms (subset={1000*(t2-t1):.1f}ms, reproject={1000*(t3-t2):.1f}ms, png={1000*(t5-t4):.1f}ms)")
+
+        return png_bytes
+
+    def generate_regular_latlon_tile(
+        self,
+        x: int,
+        y: int,
+        z: int,
+        variable: str,
+        band_idx: int = 0,
+        tile_size: int = 256,
+        rescale_min: float = None,
+        rescale_max: float = None,
+        tms: morecantile.TileMatrixSet = None
+    ) -> bytes:
+        """
+        Generate tile for an already-gridded regular lat/lon product (e.g. EMIT
+        L3 mosaics) using rasterio reprojection with spatial subsetting.
+
+        Same approach as generate_regular_tile, but the source grid is already
+        in EPSG:4326 (1D lat/lon coordinates), so tile bounds need no CRS
+        transform before being compared against the source coordinate arrays.
+
+        Args:
+            x: Tile X coordinate
+            y: Tile Y coordinate
+            z: Zoom level
+            variable: Variable name to render
+            band_idx: Band index (for 3D variables)
+            tile_size: Output tile size in pixels
+            rescale_min: Minimum value for color scaling (optional)
+            rescale_max: Maximum value for color scaling (optional)
+
+        Returns:
+            PNG image bytes
+        """
+        t0 = time.perf_counter()
+        logger.debug(f"Generating regular lat/lon tile: z={z}, x={x}, y={y}, var={variable}, band={band_idx}")
+
+        if tms is None:
+            tms = morecantile.tms.get("WebMercatorQuad")
+
+        # Tile bounds are already in EPSG:4326 - same CRS as self.lat/self.lon
+        min_lon, min_lat, max_lon, max_lat = self.tile_to_bbox(x, y, z, tms)
+        logger.debug(f"Tile geographic bbox: ({min_lon:.6f}, {min_lat:.6f}, {max_lon:.6f}, {max_lat:.6f})")
+
+        data_min_lon, data_max_lon = self.lon.min(), self.lon.max()
+        data_min_lat, data_max_lat = self.lat.min(), self.lat.max()
+
+        if (max_lon < data_min_lon or min_lon > data_max_lon or
+            max_lat < data_min_lat or min_lat > data_max_lat):
+            logger.debug("Tile outside data bounds, returning transparent")
+            return self._generate_transparent_tile(tile_size)
+
+        # Get data variable using cache (medium-impact optimization)
+        data_var = self._get_variable(variable, band_idx=band_idx)
+
+        # Extract nodata value if not already cached
+        if variable not in self.nodata_values:
+            nodata_value = None
+            if hasattr(data_var, '_FillValue'):
+                nodata_value = float(data_var._FillValue)
+            elif hasattr(data_var, 'attrs') and '_FillValue' in data_var.attrs:
+                nodata_value = float(data_var.attrs['_FillValue'])
+            self.nodata_values[variable] = nodata_value
+        else:
+            nodata_value = self.nodata_values[variable]
+
+        t1 = time.perf_counter()
+
+        # OPTIMIZATION: Extract spatial subset instead of loading full array
+        buffer_factor = 0.15  # 15% buffer for safety
+        extent_lon = max_lon - min_lon
+        extent_lat = max_lat - min_lat
+
+        buffered_min_lon = min_lon - extent_lon * buffer_factor
+        buffered_max_lon = max_lon + extent_lon * buffer_factor
+        buffered_min_lat = min_lat - extent_lat * buffer_factor
+        buffered_max_lat = max_lat + extent_lat * buffer_factor
+
+        # Find indices in coordinate arrays - handle both ascending/descending
+        lon_ascending = self.lon[0] < self.lon[-1]
+        lat_ascending = self.lat[0] < self.lat[-1]
+
+        if lon_ascending:
+            min_col = np.searchsorted(self.lon, buffered_min_lon, side='left')
+            max_col = np.searchsorted(self.lon, buffered_max_lon, side='right')
+        else:
+            max_col = np.searchsorted(self.lon[::-1], buffered_min_lon, side='left')
+            min_col = np.searchsorted(self.lon[::-1], buffered_max_lon, side='right')
+            max_col = len(self.lon) - max_col
+            min_col = len(self.lon) - min_col
+
+        if lat_ascending:
+            min_row = np.searchsorted(self.lat, buffered_min_lat, side='left')
+            max_row = np.searchsorted(self.lat, buffered_max_lat, side='right')
+        else:
+            max_row = np.searchsorted(self.lat[::-1], buffered_min_lat, side='left')
+            min_row = np.searchsorted(self.lat[::-1], buffered_max_lat, side='right')
+            max_row = len(self.lat) - max_row
+            min_row = len(self.lat) - min_row
+
+        # Clamp to array bounds
+        min_col = max(0, min_col)
+        max_col = min(len(self.lon), max_col)
+        min_row = max(0, min_row)
+        max_row = min(len(self.lat), max_row)
+
+        if min_col >= max_col or min_row >= max_row:
+            logger.debug("Empty subset after buffering, returning transparent")
+            return self._generate_transparent_tile(tile_size)
+
+        lon_subset = self.lon[min_col:max_col]
+        lat_subset = self.lat[min_row:max_row]
+
+        # Extract spatial subset of data (lazy load only what we need)
+        source_subset = data_var.isel(lat=slice(min_row, max_row), lon=slice(min_col, max_col)).values
+
+        t2 = time.perf_counter()
+
+        # Create source affine transform from coordinate arrays (degrees)
+        lon_spacing = self.lon[1] - self.lon[0]
+        lat_spacing = self.lat[1] - self.lat[0]
+
+        src_transform = Affine(lon_spacing, 0, lon_subset[0],
+                              0, lat_spacing, lat_subset[0])
+
+        logger.debug(f"Subset size: {source_subset.shape} from full {data_var.shape}, transform: {src_transform}")
+
+        # Create destination transform using TileMatrixSet
+        tile_obj = Tile(x=x, y=y, z=z)
+        xy_bbox = tms.xy_bounds(tile_obj)
+
+        pixel_width = (xy_bbox.right - xy_bbox.left) / tile_size
+        pixel_height = (xy_bbox.top - xy_bbox.bottom) / tile_size
+        dst_transform = Affine.translation(xy_bbox.left, xy_bbox.top) * Affine.scale(pixel_width, -pixel_height)
+
+        logger.debug(f"Destination transform: {dst_transform}")
+
+        tile_data = np.full((tile_size, tile_size), np.nan, dtype=np.float32)
+
+        dst_crs = tms.rasterio_crs
+        reproject(
+            source=source_subset,
+            destination=tile_data,
+            src_transform=src_transform,
+            src_crs='EPSG:4326',
+            dst_transform=dst_transform,
+            dst_crs=dst_crs,
+            resampling=Resampling.bilinear,
+            src_nodata=nodata_value if nodata_value is not None else np.nan,
+            dst_nodata=np.nan
+        )
+
+        t3 = time.perf_counter()
+
+        logger.info(f"Regular lat/lon tile z={z}, x={x}, y={y}: "
+                   f"setup={1000*(t1-t0):.1f}ms, "
+                   f"subset={1000*(t2-t1):.1f}ms ({source_subset.shape[0]}×{source_subset.shape[1]} from {data_var.shape[0]}×{data_var.shape[1]}), "
+                   f"reproject={1000*(t3-t2):.1f}ms, "
+                   f"valid_pixels={np.sum(np.isfinite(tile_data))}")
+
+        # Get normalization range
+        if rescale_min is None or rescale_max is None:
+            vmin, vmax = self.get_data_range(variable, band_idx)
+        else:
+            vmin, vmax = rescale_min, rescale_max
+
+        t4 = time.perf_counter()
+
+        png_bytes = self._data_to_png(tile_data, vmin, vmax, nodata_value)
+
+        t5 = time.perf_counter()
+
+        logger.info(f"Regular lat/lon tile complete: total={1000*(t5-t0):.1f}ms (subset={1000*(t2-t1):.1f}ms, reproject={1000*(t3-t2):.1f}ms, png={1000*(t5-t4):.1f}ms)")
 
         return png_bytes
 

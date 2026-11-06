@@ -57,7 +57,7 @@ def netcdf_info(url: str):
         tiler = get_netcdf_tiler(filepath)
 
         # Get bounds in WGS84
-        if tiler.grid_type == 'curvilinear':
+        if tiler.grid_type in ('curvilinear', 'regular_latlon'):
             bounds = tiler.get_bounds()  # Returns (min_lon, min_lat, max_lon, max_lat)
         elif tiler.grid_type == 'regular':
             # Transform UTM bounds to WGS84
@@ -193,6 +193,9 @@ def netcdf_tile(
                 var = tiler.dataset[var_name]
                 if tiler.grid_type == 'regular':
                     if 'x' in var.dims and 'y' in var.dims:
+                        spatial_vars.append(var_name)
+                elif tiler.grid_type == 'regular_latlon':
+                    if 'lat' in var.dims and 'lon' in var.dims:
                         spatial_vars.append(var_name)
                 elif tiler.grid_type == 'curvilinear':
                     if 'downtrack' in var.dims and 'crosstrack' in var.dims:
