@@ -92,6 +92,12 @@ class NetCDFTiler:
         # Get storage options if needed (S3 creds or Earthdata HTTPS auth)
         storage_options = _get_storage_options(self.filepath)
 
+        # Remote files that ship a kerchunk sidecar (EMIT L3) are opened from it:
+        # the sidecar already holds the metadata and every chunk's byte range, so
+        # none of h5netcdf's sequential HDF5 header reads over the network happen.
+        if self._try_open_from_sidecar(storage_options):
+            return
+
         # First, try to detect if this has a location group with 2D lat/lon (curvilinear grid)
         is_curvilinear = False
         location_ds = None
@@ -272,22 +278,14 @@ class NetCDFTiler:
         if 'good_wavelengths' in params.variables:
             self.good_wavelengths = params['good_wavelengths'].values
 
-    def _try_load_kerchunk_sidecar(self, storage_options: dict):
+    def _sidecar_mapper(self, storage_options: dict):
         """
-        Look for a kerchunk reference sidecar ("<file>.sidecar.json") next to
-        the NetCDF file (e.g. EMIT L3 products ship one alongside the .nc).
-
-        If found, opens it via zarr + fsspec's ReferenceFileSystem, which lets
-        query_point fetch a pixel's chunks concurrently instead of h5py's
-        sequential per-chunk iteration - ~2s vs ~40s for a full-spectrum read
-        on a small-band-chunk file. Tile rendering isn't affected since it
-        only ever touches a handful of chunks already.
-
-        No-ops (self._kerchunk_group stays None) if no sidecar exists or it
-        fails to open; callers fall back to the normal xarray read path.
+        A zarr-compatible mapper over the kerchunk reference sidecar
+        ("<file>.sidecar.json", e.g. shipped next to EMIT L3 products), or None
+        if the file has no sidecar or it cannot be read.
         """
         if not self.filepath.endswith('.nc'):
-            return
+            return None
 
         sidecar_url = self.filepath[:-len('.nc')] + '.sidecar.json'
 
@@ -297,14 +295,13 @@ class NetCDFTiler:
                 refs = json.load(f)
         except Exception as e:
             logger.debug(f"No kerchunk sidecar at {sidecar_url}: {e}")
-            return
+            return None
 
         try:
-            import zarr
-
             base_dir = self.filepath.rsplit('/', 1)[0]
             remote_protocol = 'https' if self.filepath.startswith(('http://', 'https://')) else 's3'
             remote_options = dict(storage_options or {})
+
             remote_options['asynchronous'] = True
 
             fs = fsspec.filesystem(
@@ -317,8 +314,102 @@ class NetCDFTiler:
                 template_overrides={'u': base_dir},
                 asynchronous=True,
             )
-            self._kerchunk_group = zarr.open(fs.get_mapper(''), mode='r')
-            logger.info(f"✓ Loaded kerchunk sidecar for fast point queries: {sidecar_url}")
+            return fs.get_mapper('')
+        except Exception as e:
+            logger.warning(f"Found kerchunk sidecar {sidecar_url} but could not build a reference filesystem: {e}")
+            return None
+
+    def _try_open_from_sidecar(self, storage_options: dict) -> bool:
+        """
+        Open a remote regular lat/lon product from its kerchunk sidecar instead
+        of through h5netcdf. Sets up the same state the h5netcdf path does
+        (dataset, lat/lon, grid type, wavelengths) and returns True; returns
+        False, leaving the tiler untouched, for anything it does not handle so
+        the normal path runs.
+
+        Over NASA https each HDF5 header read is a separate ~2 s round trip, so
+        h5netcdf took ~13 s to open one L3 scene; the sidecar path takes ~3 s
+        (one fetch of the sidecar, one read of lat/lon). Tile data is read the
+        same way afterwards: one chunk per ranged request, in parallel.
+        """
+        if not self.filepath.startswith(('s3://', 'http://', 'https://')):
+            return False
+
+        mapper = self._sidecar_mapper(storage_options)
+        if mapper is None:
+            return False
+
+        try:
+            import zarr
+
+            ds = xr.open_dataset(mapper, engine='zarr', consolidated=False, chunks=None)
+            lat_ok = 'lat' in ds.variables and ds['lat'].ndim == 1
+            lon_ok = 'lon' in ds.variables and ds['lon'].ndim == 1
+            if not (lat_ok and lon_ok):
+                ds.close()
+                logger.debug("Sidecar dataset does not have 1D lat/lon; using the normal open path")
+                return False
+
+            self.dataset = ds
+            self.grid_type = 'regular_latlon'
+            self.crs = 'EPSG:4326'
+            self.lat = ds['lat'].values
+            self.lon = ds['lon'].values
+            self._kerchunk_group = zarr.open(mapper, mode='r')
+
+            # zarr arrays read straight from the group (xr's group= is not
+            # accepted together with a mapper)
+            try:
+                params = self._kerchunk_group['sensor_band_parameters']
+                if 'wavelengths' in params:
+                    self.wavelengths = params['wavelengths'][:]
+                    logger.info(f"✓ Extracted {len(self.wavelengths)} wavelengths")
+                if 'fwhm' in params:
+                    self.fwhm = params['fwhm'][:]
+                if 'good_wavelengths' in params:
+                    self.good_wavelengths = params['good_wavelengths'][:]
+            except Exception as e:
+                logger.debug(f"No sensor_band_parameters in sidecar: {e}")
+
+            logger.info("✓ Opened from kerchunk sidecar (regular lat/lon grid)")
+            logger.info(f"  Lat range: {self.lat.min():.4f} to {self.lat.max():.4f} ({len(self.lat)} points)")
+            logger.info(f"  Lon range: {self.lon.min():.4f} to {self.lon.max():.4f} ({len(self.lon)} points)")
+            return True
+        except Exception as e:
+            logger.warning(f"Could not open {self.filepath} from its sidecar, using the normal path: {e}")
+            if self.dataset is not None:
+                try:
+                    self.dataset.close()
+                except Exception:
+                    pass
+            self.dataset = None
+            self.grid_type = None
+            self.crs = None
+            self.lat = None
+            self.lon = None
+            self._kerchunk_group = None
+            return False
+
+    def _try_load_kerchunk_sidecar(self, storage_options: dict):
+        """
+        Open the kerchunk reference sidecar for query_point's fast path, for
+        files opened through h5netcdf (see _try_open_from_sidecar for files
+        opened from the sidecar directly).
+
+        Lets query_point fetch a pixel's chunks concurrently instead of h5py's
+        sequential per-chunk iteration - ~2s vs ~40s for a full-spectrum read
+        on a small-band-chunk file.
+
+        No-ops (self._kerchunk_group stays None) if no sidecar exists or it
+        fails to open; callers fall back to the normal xarray read path.
+        """
+        mapper = self._sidecar_mapper(storage_options)
+        if mapper is None:
+            return
+        try:
+            import zarr
+            self._kerchunk_group = zarr.open(mapper, mode='r')
+            logger.info(f"✓ Loaded kerchunk sidecar for fast point queries: {self.filepath}")
         except Exception as e:
             logger.warning(f"Found kerchunk sidecar but failed to open via zarr: {e}")
             self._kerchunk_group = None
