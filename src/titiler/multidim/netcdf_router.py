@@ -6,7 +6,9 @@ and regular grids in projected CRS.
 """
 import logging
 import os
-from functools import lru_cache
+import threading
+from collections import OrderedDict
+from concurrent.futures import Future
 from urllib.parse import unquote, urlparse
 
 import morecantile
@@ -20,10 +22,51 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-@lru_cache(maxsize=10)
+_TILER_CACHE_SIZE = max(1, int(os.environ.get('NETCDF_TILER_CACHE_SIZE', '32')))
+_tilers: "OrderedDict[str, NetCDFTiler]" = OrderedDict()
+_building: "dict[str, Future]" = {}
+_tilers_lock = threading.Lock()
+
+
 def get_netcdf_tiler(filepath: str) -> NetCDFTiler:
-    """Cached NetCDF tiler instances"""
-    return NetCDFTiler(filepath)
+    """
+    Cached NetCDF tiler instances.
+
+    Opening a file takes seconds, and a map asks for a screenful of tiles at
+    once. Requests for a file that is already being opened wait for that one
+    open instead of each doing their own. A tiler whose signed archive URL is
+    close to expiring is rebuilt. A failed open is not cached.
+    """
+    with _tilers_lock:
+        tiler = _tilers.get(filepath)
+        if tiler is not None and not tiler.is_stale():
+            _tilers.move_to_end(filepath)
+            return tiler
+        if tiler is not None:
+            del _tilers[filepath]
+            logger.info(f"Rebuilding tiler with an expiring signed URL: {filepath}")
+        pending = _building.get(filepath)
+        owner = pending is None
+        if owner:
+            pending = _building[filepath] = Future()
+
+    if not owner:
+        return pending.result()
+
+    try:
+        tiler = NetCDFTiler(filepath)
+    except BaseException as e:
+        with _tilers_lock:
+            del _building[filepath]
+        pending.set_exception(e)
+        raise
+    with _tilers_lock:
+        _tilers[filepath] = tiler
+        while len(_tilers) > _TILER_CACHE_SIZE:
+            _tilers.popitem(last=False)
+        del _building[filepath]
+    pending.set_result(tiler)
+    return tiler
 
 
 def _resolve_filepath(url: str) -> str:

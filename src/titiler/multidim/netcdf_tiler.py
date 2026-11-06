@@ -39,6 +39,58 @@ def _get_storage_options(filepath: str) -> Optional[dict]:
     return opts or None
 
 
+# A signed archive URL is treated as stale this long before it actually expires.
+SIGNED_URL_MARGIN_SECONDS = 600
+# Used when a redirect carries no readable expiry.
+SIGNED_URL_FALLBACK_SECONDS = 600
+
+
+def _signed_url_expiry(url: str, now: float) -> float:
+    """Epoch seconds at which a redirect URL stops working (CloudFront ``Expires``
+    or S3 ``X-Amz-Date`` + ``X-Amz-Expires``); a short fallback if neither is present."""
+    from datetime import datetime, timezone
+    from urllib.parse import parse_qs, urlparse
+
+    q = parse_qs(urlparse(url).query)
+    try:
+        if 'Expires' in q:
+            return float(q['Expires'][0])
+        if 'X-Amz-Expires' in q and 'X-Amz-Date' in q:
+            start = datetime.strptime(q['X-Amz-Date'][0], '%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc)
+            return start.timestamp() + float(q['X-Amz-Expires'][0])
+    except (ValueError, IndexError):
+        pass
+    return now + SIGNED_URL_FALLBACK_SECONDS
+
+
+def _resolve_signed_url(url: str, storage_options: Optional[dict]) -> Optional[Tuple[str, float]]:
+    """
+    NASA's archive answers every request with a redirect to a short-lived signed
+    URL (CloudFront). Following it per chunk costs ~0.5 s of the ~0.65 s a chunk
+    read takes, so resolve it once and read chunks from the signed URL directly.
+
+    Returns (signed_url, expires_at_epoch), or None if the URL does not redirect
+    (not an archive that signs) or the request fails - callers then read the
+    original URL as before. The bearer token is sent only to ``url``, never to
+    the redirect target.
+    """
+    import requests
+
+    headers = {'Range': 'bytes=0-0'}
+    headers.update(((storage_options or {}).get('client_kwargs') or {}).get('headers') or {})
+    try:
+        r = requests.get(url, headers=headers, allow_redirects=False, timeout=30)
+    except Exception as e:
+        logger.debug(f"Could not resolve a signed URL for {url}: {e}")
+        return None
+    location = r.headers.get('location')
+    if r.status_code not in (301, 302, 303, 307, 308) or not location:
+        return None
+    if not location.startswith('https://'):
+        return None
+    return location, _signed_url_expiry(location, time.time())
+
+
 class NetCDFTiler:
     """Tile generator for NetCDF files with curvilinear grids (2D lat/lon) or regular grids (1D projected coordinates)"""
 
@@ -82,6 +134,7 @@ class NetCDFTiler:
         # Performance optimizations
         self._transformer = None  # Cached pyproj Transformer for regular grids
         self._kerchunk_group = None  # zarr group opened via a kerchunk reference sidecar, if found
+        self.expires_at = None  # epoch seconds after which chunk reads stop working (signed URL), or None
 
         self._load_dataset()
 
@@ -302,6 +355,25 @@ class NetCDFTiler:
             remote_protocol = 'https' if self.filepath.startswith(('http://', 'https://')) else 's3'
             remote_options = dict(storage_options or {})
 
+            if remote_protocol == 'https':
+                signed = _resolve_signed_url(self.filepath, storage_options)
+                if signed is not None:
+                    signed_url, self.expires_at = signed
+                    name = self.filepath.rsplit('/', 1)[1]
+                    point_at = '{{u}}/' + name
+                    swapped = 0
+                    for ref in refs.get('refs', {}).values():
+                        if isinstance(ref, list) and ref and ref[0] == point_at:
+                            ref[0] = signed_url
+                            swapped += 1
+                    if swapped:
+                        # The signed URL needs no credentials; do not send the
+                        # bearer token on to the CDN.
+                        remote_options.pop('client_kwargs', None)
+                        logger.info(f"Reading chunks from a signed URL (valid ~{int(self.expires_at - time.time())} s)")
+                    else:
+                        self.expires_at = None
+
             remote_options['asynchronous'] = True
 
             fs = fsspec.filesystem(
@@ -413,6 +485,10 @@ class NetCDFTiler:
         except Exception as e:
             logger.warning(f"Found kerchunk sidecar but failed to open via zarr: {e}")
             self._kerchunk_group = None
+
+    def is_stale(self) -> bool:
+        """True once the signed URL chunk reads depend on is about to expire."""
+        return self.expires_at is not None and time.time() > self.expires_at - SIGNED_URL_MARGIN_SECONDS
 
     def get_bounds(self) -> Tuple[float, float, float, float]:
         """Get geographic bounds (min_lon, min_lat, max_lon, max_lat)"""
