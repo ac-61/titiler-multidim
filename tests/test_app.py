@@ -99,7 +99,7 @@ store_params["pyramid_store"] = {
 
 
 def get_variables_test(app, ds_params):
-    response = app.get("/xarray/variables", params=ds_params["params"])
+    response = app.get("/variables", params=ds_params["params"])
     assert response.status_code == 200
     # TODO: Do we care about the order?
     assert set(response.json()) == set(ds_params["variables"])
@@ -112,7 +112,7 @@ def test_get_variables(store_params, app):
 
 def get_info_test(app, ds_params):
     response = app.get(
-        "/xarray/info",
+        "/info",
         params=ds_params["params"],
     )
     assert response.status_code == 200
@@ -131,7 +131,7 @@ def test_get_info(store_params, app):
 
 def get_tilejson_test(app, ds_params):
     response = app.get(
-        "/xarray/WebMercatorQuad/tilejson.json",
+        "/WebMercatorQuad/tilejson.json",
         params=ds_params["params"],
     )
     assert response.status_code == 200
@@ -151,7 +151,7 @@ def test_get_tilejson(store_params, app):
 
 def get_tile_test(app, ds_params, zoom: int = 0):
     response = app.get(
-        f"/xarray/tiles/WebMercatorQuad/{zoom}/0/0.png",
+        f"/tiles/WebMercatorQuad/{zoom}/0/0.png",
         params=ds_params["params"],
     )
     assert response.status_code == 200
@@ -170,7 +170,7 @@ def test_get_tile(store_params, app):
 
 def histogram_test(app, ds_params):
     response = app.get(
-        "/xarray/histogram",
+        "/histogram",
         params=ds_params["params"],
     )
     assert response.status_code == 200
@@ -191,7 +191,7 @@ def test_histogram(store_params, app):
 def test_histogram_error(store_params, app):
     store_path = store_params["params"]["url"]
     response = app.get(
-        "/xarray/histogram",
+        "/histogram",
         params={"url": store_path},
     )
     assert response.status_code == 422

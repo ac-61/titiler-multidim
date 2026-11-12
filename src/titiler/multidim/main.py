@@ -98,7 +98,7 @@ xarray_factory = XarrayMosaicTilerFactory(
     ],
     templates=templates,
 )
-app.include_router(xarray_factory.router, prefix="/xarray", tags=["Xarray Tiler API"])
+app.include_router(xarray_factory.router, tags=["Xarray Tiler API"])
 TITILER_CONFORMS_TO.update(xarray_factory.conforms_to)
 
 ###############################################################################
