@@ -1,0 +1,44 @@
+# Packages titiler-multidim needs that the MMGIS python-environment.yml does not
+# already install, each pinned to the version in uv.lock.
+#
+# INSTALL ON TOP OF THE MMGIS MAMBA ENVIRONMENT
+#
+# 1. Create the environment from the MMGIS yml, if you have not already.
+#    (The yml installs its Python packages through its own `pip:` section, so
+#    these packages go in through pip too.)
+#
+#        mamba env create -f /path/to/MMGIS/python-environment.yml
+#
+# 2. Activate it and install this file with that environment's pip. From this
+#    directory:
+#
+#        mamba activate mmgis
+#        pip install -r python-requirements.txt
+#        pip install --no-deps -e .         # titiler-multidim itself
+#
+#    If the environment already exists, skip step 1; the same two pip commands
+#    work on it.
+#
+# Why pip and not `mamba install`: earthaccess-auth and gribberish are not on
+# conda-forge, and pip is what the yml already uses for these kinds of packages.
+#
+# Why --no-deps on the second command: titiler-multidim declares titiler-core,
+# titiler-xarray and titiler-mosaic >= 2.4.0 and exact pins for affine,
+# morecantile, pyproj and rasterio. Letting pip resolve those would change what
+# the yml pins (titiler 2.2.x, needed by titiler-pgstac and tipg) and leave the
+# environment inconsistent. The code was tested against the yml's versions.
+#
+# One side effect: aiobotocore needs python-dateutil < 3, so the yml's
+# python-dateutil (4.0.0 when this was written) is replaced by 2.9.x.
+#
+# Do not run a plain `pip install -e .` in this environment, for the reason
+# above. Everything else titiler-multidim imports (titiler-*, fastapi, xarray,
+# zarr, h5netcdf, h5py, rasterio, rioxarray, scipy, pillow, obstore, ...)
+# already comes from the yml.
+aiobotocore==3.9.2
+aiohttp==3.14.5
+boto3==1.43.75
+earthaccess-auth==0.4.0
+gribberish[zarr]==1.8.3
+icechunk==2.3.0
+s3fs==2026.9.0
