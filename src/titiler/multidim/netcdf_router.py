@@ -17,6 +17,15 @@ from fastapi.responses import Response
 
 from titiler.multidim.netcdf_tiler import NetCDFTiler
 
+try:
+    # Let Earthdata login problems reach main.py's handlers (sanitized messages)
+    # instead of the generic 500 below. earthaccess-auth is absent in some deployments.
+    from earthaccess_auth.exceptions import LoginAttemptFailure, LoginStrategyUnavailable
+
+    _AUTH_ERRORS = (LoginAttemptFailure, LoginStrategyUnavailable)
+except ImportError:
+    _AUTH_ERRORS = ()
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
@@ -172,6 +181,8 @@ def netcdf_info(url: str):
 
         return response
 
+    except _AUTH_ERRORS:
+        raise
     except Exception as e:
         logger.error(f"Error getting NetCDF info: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -213,6 +224,8 @@ def netcdf_point_query(url: str, lon: float, lat: float, variable: str, group: s
     except ValueError as e:
         logger.error(f"ValueError in point query: {e}")
         raise HTTPException(status_code=400, detail=str(e))
+    except _AUTH_ERRORS:
+        raise
     except Exception as e:
         logger.error(f"Error querying NetCDF point: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -334,6 +347,8 @@ def netcdf_tile(
         return Response(content=tile_bytes, media_type="image/png")
 
     except HTTPException:
+        raise
+    except _AUTH_ERRORS:
         raise
     except Exception as e:
         logger.error(f"Error generating NetCDF tile: {e}", exc_info=True)

@@ -91,6 +91,56 @@ def _resolve_signed_url(url: str, storage_options: Optional[dict]) -> Optional[T
     return location, _signed_url_expiry(location, time.time())
 
 
+EDL_HOST = 'urs.earthdata.nasa.gov'
+
+
+def _earthdata_auth_failure(url: str, storage_options: Optional[dict]) -> Optional[Exception]:
+    """
+    Why a failed open of an https file was an Earthdata login problem, or None.
+
+    NASA's archive answers a request it does not accept with a redirect to
+    ``urs.earthdata.nasa.gov``, and the client then ends up on an HTML login page,
+    so a bad token only shows later as a file-format error. This re-asks once,
+    without following the redirect, and says what is wrong:
+
+    - a bearer token was sent and EDL still redirected to login: it was rejected
+      (``LoginAttemptFailure``);
+    - no token and no ~/.netrc were configured: say so (``LoginStrategyUnavailable``).
+
+    A ~/.netrc setup is left alone: requests would not follow the redirect that
+    lets netrc log in, so a redirect here would not prove anything. Called only
+    after a failed open, so a healthy request costs nothing. The exceptions carry
+    fixed text; the upstream response is never put in them.
+    """
+    if not url.startswith(('http://', 'https://')):
+        return None
+    from earthaccess_auth.exceptions import LoginAttemptFailure, LoginStrategyUnavailable
+    import requests
+
+    client_kwargs = (storage_options or {}).get('client_kwargs') or {}
+    headers = dict(client_kwargs.get('headers') or {})
+    has_token = bool(headers.get('Authorization'))
+    if not has_token and client_kwargs.get('trust_env'):
+        return None
+    headers['Range'] = 'bytes=0-0'
+    try:
+        r = requests.get(url, headers=headers, allow_redirects=False, timeout=30)
+    except Exception as e:
+        logger.debug(f"Could not check Earthdata access for {url}: {e}")
+        return None
+    location = r.headers.get('location') or ''
+    if r.status_code not in (301, 302, 303, 307, 308) or EDL_HOST not in location:
+        return None
+    if has_token:
+        return LoginAttemptFailure(
+            'Earthdata Login did not accept EARTHDATA_TOKEN (expired or invalid)'
+        )
+    return LoginStrategyUnavailable(
+        'This file needs NASA Earthdata Login: set EARTHDATA_TOKEN, or add a '
+        f'{EDL_HOST} entry to ~/.netrc, in the tile server environment'
+    )
+
+
 class NetCDFTiler:
     """Tile generator for NetCDF files with curvilinear grids (2D lat/lon) or regular grids (1D projected coordinates)"""
 
@@ -136,7 +186,13 @@ class NetCDFTiler:
         self._kerchunk_group = None  # zarr group opened via a kerchunk reference sidecar, if found
         self.expires_at = None  # epoch seconds after which chunk reads stop working (signed URL), or None
 
-        self._load_dataset()
+        try:
+            self._load_dataset()
+        except Exception as e:
+            failure = _earthdata_auth_failure(filepath, _get_storage_options(filepath))
+            if failure is not None:
+                raise failure from e
+            raise
 
     def _load_dataset(self):
         """Load dataset and detect grid type (curvilinear vs regular)"""
